@@ -308,6 +308,14 @@ class LinearBase(PluggableLayer):
                 else get_tensor_model_parallel_world_size()
             )
 
+        config = get_current_vllm_config_or_none()
+        if config is not None and config.load_config.load_format == "dartmoq":
+            from vllm.model_executor.layers.dartmoq.linear import packed_linear_method
+
+            method = packed_linear_method(self)
+            if method is not None:
+                self.quant_method = method
+
     def update_param_tp_status(self):
         # Single source of truth for a parameter's TP state. BasevLLMParameter
         # stamps self.tp_rank with the *global* rank in __init__; this reconciles

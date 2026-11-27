@@ -131,6 +131,8 @@ if TYPE_CHECKING:
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
+    VLLM_DARTMOQ_KERNELS: str | None = None
+    DARTMOQ_HOME: str | None = None
     VLLM_DISABLE_PYNCCL: bool = False
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
@@ -1237,6 +1239,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ["cuda", "triton"],
         case_sensitive=False,
     ),
+    "VLLM_DARTMOQ_KERNELS": lambda: os.environ.get("VLLM_DARTMOQ_KERNELS"),
+    "DARTMOQ_HOME": lambda: os.environ.get("DARTMOQ_HOME"),
     # Disable pynccl (using torch.distributed instead)
     "VLLM_DISABLE_PYNCCL": lambda: (
         os.getenv("VLLM_DISABLE_PYNCCL", "False").lower() in ("true", "1")
@@ -2356,6 +2360,8 @@ def compile_factors() -> dict[str, object]:
     Start with every known vLLM env var; drop entries in `ignored_factors`;
     hash everything else. This keeps the cache key aligned across workers."""
     ignored_factors: set[str] = {
+        "VLLM_DARTMOQ_KERNELS",
+        "DARTMOQ_HOME",
         "MAX_JOBS",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
         "VLLM_RPC_BASE_PATH",

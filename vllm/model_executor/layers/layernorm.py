@@ -156,11 +156,29 @@ class GemmaRMSNorm(CustomOp):
         self,
         hidden_size: int,
         eps: float = 1e-6,
+        *,
+        use_dartmoq: bool = False,
     ) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         set_weight_attrs(self.weight, {"dummy_weight_value": 0.0})
         self.variance_epsilon = eps
+        self.uses_dartmoq = False
+        if use_dartmoq:
+            import vllm.model_executor.layers.dartmoq.gated_norm  # noqa: F401
+            from vllm.platforms import current_platform
+
+            if current_platform.is_cuda():
+                self.uses_dartmoq = True
+                self._forward_method = self.forward_dartmoq
+                logger.info_once("Using DartMoQ standalone RMSNorm.")
+
+    def forward_dartmoq(
+        self, x: torch.Tensor, residual: torch.Tensor | None = None
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if residual is not None:
+            return self.forward_native(x, residual)
+        return torch.ops.vllm.dartmoq_rms_norm(x, self.weight, self.variance_epsilon)
 
     def forward_native(
         self,
@@ -342,8 +360,31 @@ class RMSNormGated(CustomOp):
         self.norm_before_gate = norm_before_gate
         self.reset_parameters()
 
+        # Always register the op (the project kernel loads lazily on first call),
+        # so a compiled artifact that references it never meets a process
+        # without it.
+        import vllm.model_executor.layers.dartmoq.gated_norm  # noqa: F401
+
+        # DartMoQ's kernel covers the ungrouped norm-then-silu-gate form only
+        self.uses_dartmoq = False
+        if group_size is None and norm_before_gate and activation in ("silu", "swish"):
+            from vllm.model_executor.layers.dartmoq import dartmoq_kernel_enabled
+            from vllm.platforms import current_platform
+
+            if current_platform.is_cuda() and dartmoq_kernel_enabled("gated_norm"):
+                self.uses_dartmoq = True
+                self._forward_method = self.forward_dartmoq
+                logger.info_once("Using DartMoQ gated RMSNorm.")
+
     def reset_parameters(self):
         torch.nn.init.ones_(self.weight)
+
+    def forward_dartmoq(
+        self, x: torch.Tensor, z: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if z is None:
+            return self.forward_native(x, z)
+        return torch.ops.vllm.dartmoq_rms_norm_gated(x, z, self.weight, self.eps)
 
     @staticmethod
     def forward_static(

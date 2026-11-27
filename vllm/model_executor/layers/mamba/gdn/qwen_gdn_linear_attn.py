@@ -28,6 +28,7 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
+from vllm.model_executor.layers.dartmoq import dartmoq_kernel_enabled
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -147,8 +148,13 @@ def _aiter_flydsl_unsupported_reasons(
 
 def _resolve_gdn_prefill_backend(
     vllm_config: VllmConfig,
-) -> tuple[str, Literal["triton", "flashinfer", "cutedsl", "aiter_flydsl", "sycl"]]:
+) -> tuple[
+    str, Literal["triton", "flashinfer", "cutedsl", "aiter_flydsl", "sycl", "dartmoq"]
+]:
     """Resolve GDN prefill backend.
+
+    On CUDA Qwen3.5, ``gdn_prefill`` in ``additional_config["dartmoq_kernels"]``
+    (or ``VLLM_DARTMOQ_KERNELS``) takes precedence over native CUDA backends.
 
     The SYCL kernel is chosen when ``requested in ["sycl", "auto"]``, the
     platform is XPU and ``_xpu_C::gdn_attention`` is built. Unlike the other
@@ -243,6 +249,12 @@ def _resolve_gdn_prefill_backend(
     if not current_platform.is_cuda():
         return backend, "triton"
 
+    model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", None)
+    if model_type in ("qwen3_5_text", "qwen3_5_moe_text") and dartmoq_kernel_enabled(
+        "gdn_prefill", vllm_config
+    ):
+        return backend, "dartmoq"
+
     supports_flashinfer = False
     supports_cutedsl = False
 
@@ -296,6 +308,7 @@ def _log_gdn_backend_decision(
         "aiter_flydsl": "AITER FlyDSL",
         "triton": "Triton/FLA",
         "sycl": "SYCL",
+        "dartmoq": "DartMoQ",
     }[active_backend]
     logger.info_once(
         "Using %s GDN prefill kernel (requested=%s, head_k_dim=%s).",
@@ -378,7 +391,10 @@ class ChunkGatedDeltaRule(CustomOp):
         backend, active_backend = _resolve_gdn_prefill_backend(vllm_config)
         self.gdn_prefill_backend = active_backend
 
-        if backend in ("flashinfer", "cutedsl") and active_backend != backend:
+        if backend in ("flashinfer", "cutedsl") and active_backend not in (
+            backend,
+            "dartmoq",
+        ):
             logger.warning_once(
                 "GDN prefill backend '%s' is selected but cannot use this "
                 "kernel on the current platform. Falling back to Triton/FLA.",
@@ -395,6 +411,8 @@ class ChunkGatedDeltaRule(CustomOp):
             self._forward_method = self.forward_cutedsl
         elif active_backend == "aiter_flydsl":
             self._forward_method = self.forward_aiter_flydsl
+        elif active_backend == "dartmoq":
+            self._forward_method = self.forward_dartmoq
         else:
             self._forward_method = self.forward_native
 
@@ -430,6 +448,39 @@ class ChunkGatedDeltaRule(CustomOp):
             co_flat = core_attn_out.reshape(-1)
             co_flat[: o_flat.numel()].copy_(o_flat)
         return o, final_state
+
+    def forward_dartmoq(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        initial_state: torch.Tensor,
+        output_final_state: bool,
+        cu_seqlens: tuple[int, ...] | None = None,
+        chunk_indices: torch.Tensor | None = None,
+        chunk_offsets: torch.Tensor | None = None,
+        use_qk_l2norm_in_kernel: bool = True,
+        core_attn_out: torch.Tensor | None = None,
+        aiter_prefill_metadata: object | None = None,
+    ):
+        from vllm.model_executor.layers.dartmoq.gdn_prefill import (
+            dartmoq_chunk_gated_delta_rule,
+        )
+
+        return dartmoq_chunk_gated_delta_rule(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            core_attn_out=core_attn_out,
+        )
 
     def forward_native(
         self,
@@ -1149,6 +1200,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         use_fused_gdn_spec_decode = (
             self.enable_fused_gdn_spec_decode
+            and not self.norm.uses_dartmoq
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )
@@ -1405,7 +1457,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 beta=beta,
                 initial_state=state,
                 output_final_state=True,
-                cu_seqlens=cu_seqlens,
+                cu_seqlens=(
+                    None if self.gdn_prefill_backend == "dartmoq" else cu_seqlens
+                ),
                 chunk_indices=chunk_indices,
                 chunk_offsets=chunk_offsets,
                 use_qk_l2norm_in_kernel=False,
@@ -1828,7 +1882,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     beta=beta_non_spec,
                     initial_state=initial_state,
                     output_final_state=True,
-                    cu_seqlens=attn_metadata.prefill_query_start_loc,
+                    cu_seqlens=(
+                        attn_metadata.dartmoq_prefill_bounds
+                        if self.gdn_prefill_backend == "dartmoq"
+                        else attn_metadata.prefill_query_start_loc
+                    ),
                     chunk_indices=attn_metadata.chunk_indices,
                     chunk_offsets=attn_metadata.chunk_offsets,
                     use_qk_l2norm_in_kernel=False,

@@ -1112,6 +1112,7 @@ def main(args: argparse.Namespace):
     )
     print(f"Total num prompt tokens:  {total_prompt_tokens}")
     print(f"Total num output tokens:  {total_output_tokens}")
+    print(f"Input throughput: {total_prompt_tokens / elapsed_time:.2f} input tokens/s")
 
     # Output JSON results if specified
     if args.output_json:

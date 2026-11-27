@@ -42,6 +42,7 @@ from vllm.distributed import (
     get_pp_group,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.dartmoq import dartmoq_kernel_enabled
 from vllm.model_executor.layers.fused_moe.utils import (
     is_model_fused_shared_expert_compatible,
 )
@@ -136,6 +137,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         cache_config = vllm_config.cache_config
         parallel_config = vllm_config.parallel_config
         quant_config = vllm_config.quant_config
+        use_dartmoq_rms_norm = dartmoq_kernel_enabled("rms_norm", vllm_config)
 
         self.layer_type = layer_type
         self.layer_idx = extract_layer_index(prefix)
@@ -163,6 +165,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 prefix=f"{prefix}.self_attn",
                 reduce_results=not self.use_attn_reduce_scatter_for_moe,
                 mrope_positions_factor=mrope_positions_factor(vllm_config),
+                use_dartmoq_rms_norm=use_dartmoq_rms_norm,
             )
         else:
             raise ValueError(f"Invalid layer_type {self.layer_type}")
@@ -186,10 +189,10 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             raise ValueError(f"Invalid model_type {config.model_type}")
 
         self.input_layernorm = Qwen3_5RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
+            config.hidden_size, eps=config.rms_norm_eps, use_dartmoq=use_dartmoq_rms_norm
         )
         self.post_attention_layernorm = Qwen3_5RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
+            config.hidden_size, eps=config.rms_norm_eps, use_dartmoq=use_dartmoq_rms_norm
         )
 
         self.layer_scale = getattr(config, "layer_scale", False)
@@ -273,7 +276,11 @@ class Qwen3_5Model(Qwen3NextModel):
         )
 
         if get_pp_group().is_last_rank:
-            self.norm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.norm = Qwen3_5RMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+                use_dartmoq=dartmoq_kernel_enabled("rms_norm", vllm_config),
+            )
         else:
             self.norm = PPMissingLayer()
 

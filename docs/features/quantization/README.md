@@ -8,6 +8,7 @@ Quantization trades off model precision for smaller memory footprint, allowing l
 The following are the supported quantization formats for vLLM:
 
 - [AutoAWQ](auto_awq.md)
+- [DartMoQ bit-partitioned Qwen3.5-MoE checkpoints](dartmoq.md)
 - [BitsAndBytes](bnb.md)
 - [GPTQModel](gptqmodel.md)
 - [Intel Neural Compressor](inc.md)

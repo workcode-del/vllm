@@ -568,6 +568,13 @@ class VllmConfig:
             vllm_factors.append(additional_config_hash)
         else:
             vllm_factors.append("None")
+        # DartMoQ kernels change the traced graph; the switch may come from an
+        # env var, which additional_config alone would not capture. Appended
+        # only when enabled so default cache keys are unchanged.
+        from vllm.model_executor.layers.dartmoq import enabled_dartmoq_kernels
+
+        if dartmoq_kernels := enabled_dartmoq_kernels(self):
+            vllm_factors.append("dartmoq:" + ",".join(sorted(dartmoq_kernels)))
         factors.append(vllm_factors)
 
         hash_str = safe_hash(str(factors).encode(), usedforsecurity=False).hexdigest()[

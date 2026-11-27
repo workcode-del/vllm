@@ -121,6 +121,7 @@ class GDNAttentionMetadata:
     chunk_offsets: torch.Tensor | None = None
     # Chunk-kernel inputs for prefill
     prefill_query_start_loc: torch.Tensor | None = None
+    dartmoq_prefill_bounds: tuple[int, ...] | None = None
     prefill_state_indices: torch.Tensor | None = None
     prefill_has_initial_state: torch.Tensor | None = None
     aiter_prefill_metadata: object | None = None
@@ -155,7 +156,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         )
 
         self.gdn_prefill_backend: Literal[
-            "triton", "flashinfer", "cutedsl", "aiter_flydsl", "sycl"
+            "triton", "flashinfer", "cutedsl", "aiter_flydsl", "sycl", "dartmoq"
         ]
         _, self.gdn_prefill_backend = _resolve_gdn_prefill_backend(vllm_config)
         self._check_chunk_metadata_override(type(self), self.gdn_prefill_backend)
@@ -511,6 +512,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         chunk_indices: torch.Tensor | None = None
         chunk_offsets: torch.Tensor | None = None
         prefill_query_start_loc: torch.Tensor | None = None
+        dartmoq_prefill_bounds: tuple[int, ...] | None = None
         prefill_state_indices: torch.Tensor | None = None
         prefill_has_initial_state: torch.Tensor | None = None
         aiter_prefill_metadata: object | None = None
@@ -546,6 +548,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                         cu_seqlens=prefill_query_start_loc,
                     )
                 )
+            elif self.gdn_prefill_backend == "dartmoq":
+                assert prefill_query_start_loc_cpu is not None
+                dartmoq_prefill_bounds = tuple(prefill_query_start_loc_cpu.tolist())
             elif self.gdn_prefill_backend != "flashinfer":
                 # FlashInfer's chunk kernel consumes cu_seqlens directly and
                 # never reads chunk_indices/chunk_offsets, so skip the FLA
@@ -684,6 +689,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             prefill_query_start_loc=prefill_query_start_loc,
+            dartmoq_prefill_bounds=dartmoq_prefill_bounds,
             prefill_state_indices=prefill_state_indices,
             prefill_has_initial_state=prefill_has_initial_state,
             aiter_prefill_metadata=aiter_prefill_metadata,

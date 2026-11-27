@@ -16,6 +16,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.model_executor.layers.attention import Attention
@@ -220,6 +221,22 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 prefix=f"{prefix}.shared_expert",
             )
 
+        self.use_dartmoq_experts = vllm_config.load_config.load_format == "dartmoq"
+        if self.use_dartmoq_experts:
+            from vllm.model_executor.layers.dartmoq.wxa16 import DartMoQRoutedExperts
+
+            if self.is_fused_shared_expert_enabled or self.replicate_shared_expert:
+                raise ValueError("DartMoQ needs an unfused, TP-sharded shared expert")
+            mode = vllm_config.additional_config.get("dartmoq_moe_mode", "wxa16")
+            self.experts = DartMoQRoutedExperts(
+                config, prefix, self.gate, self.tp_size, mode,
+                vllm_config.additional_config.get("dartmoq_dispatch", "auto"),
+                vllm_config.scheduler_config.max_num_seqs,
+                vllm_config.model_config.dtype,
+                require_device_dispatch=not vllm_config.model_config.enforce_eager,
+            )
+            return
+
         self.experts = FusedMoEFactory(
             shared_experts=(
                 None if self.replicate_shared_expert else self.shared_expert
@@ -254,6 +271,14 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
+        if self.use_dartmoq_experts:
+            output = self.experts(hidden_states)
+            if self.shared_expert is not None:
+                output = output + self.shared_expert(hidden_states)
+            if self.tp_size > 1:
+                output = tensor_model_parallel_all_reduce(output)
+            return output.view(orig_shape)
+
         if self.is_sequence_parallel and not already_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
 
@@ -287,6 +312,7 @@ class Qwen3NextAttention(nn.Module):
         reduce_results: bool = True,
         prefix: str = "",
         mrope_positions_factor: int = 4,
+        use_dartmoq_rms_norm: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -367,8 +393,12 @@ class Qwen3NextAttention(nn.Module):
             else {},
         )
 
-        self.q_norm = Qwen3NextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = Qwen3NextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.q_norm = Qwen3NextRMSNorm(
+            self.head_dim, eps=config.rms_norm_eps, use_dartmoq=use_dartmoq_rms_norm
+        )
+        self.k_norm = Qwen3NextRMSNorm(
+            self.head_dim, eps=config.rms_norm_eps, use_dartmoq=use_dartmoq_rms_norm
+        )
 
         # Fuse the gated split + QK-RMSNorm + (partial) NeoX RoPE + gate copy.
         mm_config = model_config.multimodal_config if model_config else None
@@ -387,6 +417,7 @@ class Qwen3NextAttention(nn.Module):
         )
         self.use_fused_qk_norm_rope_gate = (
             self.attn_output_gate
+            and not self.q_norm.uses_dartmoq
             and getattr(self.rotary_emb, "is_neox_style", False)
             and (current_platform.is_cuda() or current_platform.is_xpu())
             and supports_dtype

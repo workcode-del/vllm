@@ -35,6 +35,8 @@ class LoadConfig:
       back to the pytorch bin format if safetensors format is not available.
     - "pt" will load the weights in the pytorch bin format.
     - "safetensors" will load the weights in the safetensors format.
+    - "dartmoq" runs local Qwen3.5-MoE WxA16 expert pools with DartMoQ kernels;
+      "dartmoq_dense" expands the same checkpoint into native vLLM experts.
     - "instanttensor" will load the Safetensors weights on CUDA devices using
       InstantTensor, which enables distributed loading with pipelined prefetching
       and fast direct I/O.
